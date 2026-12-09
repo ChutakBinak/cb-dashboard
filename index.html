@@ -1350,6 +1350,7 @@ function renderDateGuardBanner(){
   }catch(e){}
 }
 let showInrConversion=false,_fxCache={};
+var _fxFailAt={},_fxInflight={};
 // ---- FX helpers: single source of truth for INR value of any row ----
 function isINR(r){return !r||!r.currency||r.currency==='INR';}
 function fxRateOf(r){if(isINR(r))return 1;const v=_fxCache[r.date+':'+r.currency];return (typeof v==='number'&&v>0)?v:0;}
@@ -1820,7 +1821,7 @@ function render() {
   try{window._dupInv=dupInvoiceMap();}catch(e){window._dupInv={};}
   try{renderDateGuardBanner();}catch(e){}
   applyCurrencies();
-  const _fS0=filtered(sales).concat(filtered(purchases)),_fgn=_fS0.filter(r=>r.currency&&r.currency!=='INR'&&_fxCache[r.date+':'+r.currency]===undefined);if(_fgn.length>0){const _uk=[...new Set(_fgn.map(s=>s.date+':'+s.currency))];Promise.all(_uk.map(k=>{const[d,c]=k.split(':');return fetchFxRate(d,c);})).then(()=>render());}
+  const _fS0=filtered(sales).concat(filtered(purchases)),_fgn=_fS0.filter(fxNeedsFetch);if(_fgn.length>0){const _uk=[...new Set(_fgn.map(s=>s.date+':'+s.currency))];Promise.all(_uk.map(k=>{const[d,c]=k.split(':');return fetchFxRate(d,c);})).then(()=>render());}
   const fS=filtered(sales),fP=filtered(purchases);
   const tS=fS.reduce((s,r)=>s+inrOf(r),0);
   const tE=fP.reduce((s,r)=>s+inrOf(r),0);
@@ -1918,21 +1919,42 @@ function fxInr(r){
   if(!rate) return '';
   return '<br><span style="font-size:.7rem;color:var(--green)">&#x2248; &#x20B9;'+Math.round(r.amount*rate).toLocaleString('en-IN')+'<span style="opacity:.55;font-size:.65rem"> @'+rate.toFixed(2)+'</span></span>';
 }
+// FX: the free currency-api skips some days (no file published), and one failed
+// lookup used to be cached as 0 for the whole session, so that invoice stayed
+// "not converted" and was left out of every INR total. Now: several sources,
+// a few earlier days as fallback, good rates saved in localStorage, and a failed
+// lookup is retried after a minute instead of never.
+try{const _sv=JSON.parse(localStorage.getItem('cb_fx_cache')||'{}');Object.keys(_sv).forEach(k=>{if(typeof _sv[k]==='number'&&_sv[k]>0)_fxCache[k]=_sv[k];});}catch(e){}
+function _fxSave(){try{const o={};Object.keys(_fxCache).forEach(k=>{if(_fxCache[k]>0)o[k]=_fxCache[k];});localStorage.setItem('cb_fx_cache',JSON.stringify(o));}catch(e){}}
+function fxNeedsFetch(r){if(isINR(r))return false;const k=r.date+':'+r.currency;if(_fxCache[k]>0||_fxInflight[k])return false;return !_fxFailAt[k]||(Date.now()-_fxFailAt[k]>60000);}
+function _fxShiftDate(d,n){const t=new Date(d+'T00:00:00Z');t.setUTCDate(t.getUTCDate()-n);return t.toISOString().slice(0,10);}
+async function _fxGet(url,pick){try{const res=await fetch(url);if(!res.ok)return 0;const v=pick(await res.json());return (typeof v==='number'&&v>0)?v:0;}catch(e){return 0;}}
+async function _fxLookup(date,cur){
+  const lc=cur.toLowerCase(),uc=cur.toUpperCase();
+  const fawaz=d=>_fxGet('https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@'+d+'/v1/currencies/'+lc+'.min.json',j=>j&&j[lc]&&j[lc].inr)
+    .then(v=>v||_fxGet('https://'+d+'.currency-api.pages.dev/v1/currencies/'+lc+'.min.json',j=>j&&j[lc]&&j[lc].inr));
+  const today=new Date().toISOString().slice(0,10);
+  const valid=/^\d{4}-\d{2}-\d{2}$/.test(date);
+  if(valid&&date<today){
+    let v=await fawaz(date);if(v)return v;
+    // ECB reference rates; a weekend/holiday date returns the last working day
+    v=await _fxGet('https://api.frankfurter.dev/v1/'+date+'?base='+uc+'&symbols=INR',j=>j&&j.rates&&j.rates.INR);if(v)return v;
+    for(let i=1;i<=4;i++){v=await fawaz(_fxShiftDate(date,i));if(v)return v;}
+  }
+  // today, a future date or nothing else worked: use the latest rate
+  return (await fawaz('latest'))||(await _fxGet('https://api.frankfurter.dev/v1/latest?base='+uc+'&symbols=INR',j=>j&&j.rates&&j.rates.INR));
+}
 async function fetchFxRate(date, currency) {
   const key = date + ':' + currency;
-  if (_fxCache[key] !== undefined) return _fxCache[key];
-  try {
-    const cur = currency.toLowerCase();
-    const url = `https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@${date}/v1/currencies/${cur}.min.json`;
-    const res = await fetch(url);
-    const data = await res.json();
-    const rate = data[cur]?.inr || 0;
-    _fxCache[key] = rate;
+  if (_fxCache[key] > 0) return _fxCache[key];
+  if (_fxInflight[key]) return _fxInflight[key];
+  _fxInflight[key] = _fxLookup(String(date||''), String(currency||'').trim()).then(rate => {
+    if (rate > 0) { _fxCache[key] = rate; delete _fxFailAt[key]; _fxSave(); }
+    else { _fxCache[key] = 0; _fxFailAt[key] = Date.now(); }
+    delete _fxInflight[key];
     return rate;
-  } catch(e) {
-    _fxCache[key] = 0;
-    return 0;
-  }
+  });
+  return _fxInflight[key];
 }
 async function toggleInrConversion(){
   showInrConversion=!showInrConversion;
@@ -1943,7 +1965,7 @@ async function toggleInrConversion(){
     btn.style.borderColor=showInrConversion?'var(--green)':'var(--border)';
   }
   if(showInrConversion){
-    const needed=sales.filter(s=>s.currency&&s.currency!=='INR');
+    const needed=sales.filter(fxNeedsFetch);
     const uniqueKeys=[...new Set(needed.map(s=>s.date+':'+s.currency))];
     await Promise.all(uniqueKeys.map(k=>{const[d,c]=k.split(':');return fetchFxRate(d,c);}));
   }
@@ -2455,7 +2477,7 @@ function showToast(msg,type='info'){
 const CURRENCIES=[
   {code:'INR',sym:'₹',locale:'en-IN'},
   {code:'USD',sym:'$',locale:'en-US'},
-  {code:'EUR',sym:'€',locale:'de-DE'},
+  {code:'EUR',sym:'€',locale:'en-IE'},
   {code:'GBP',sym:'£',locale:'en-GB'},
   {code:'AED',sym:'د.إ',locale:'ar-AE'},
   {code:'JPY',sym:'¥',locale:'ja-JP'},
